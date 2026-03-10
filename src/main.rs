@@ -51,22 +51,21 @@ fn main() -> std::io::Result<()> {
                     }
                 }
                 Event::KeyReleased {
-                    code: _,
+                    code,
                     alt: _,
                     ctrl: _,
                     shift: _,
                     system: _,
                 } => {
-                    for i in 0..16 {
-                        emulator.set_key_state(i, false);
+                    if let Some(val) = process_key(code) {
+                        emulator.set_key_state(val, false);
                     }
                 }
                 _ => {}
             }
         }
 
-        let op = emulator.cycle();
-        println!("{:#x}", op);
+        emulator.cycle();
         if emulator.should_draw() {
             let screen = emulator.get_screen();
             for (i, y) in screen.iter().enumerate() {

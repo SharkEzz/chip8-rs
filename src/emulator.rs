@@ -1,4 +1,5 @@
 use rand::random;
+use std::time::{Duration, Instant};
 
 const FONT_SET: &[u8] = &[
     0xF0, 0x90, 0x90, 0x90, 0xF0, // 0
@@ -32,6 +33,7 @@ pub struct Emulator {
     key: [bool; 16],        // key[x] = True if a key is pressed
     screen: [[u8; 64]; 32], // Screen (64 x 32)
     draw: bool,             // True if the emulator should draw the screen in the next iteration
+    last_timer_tick: Instant,
 }
 
 impl Emulator {
@@ -48,6 +50,7 @@ impl Emulator {
             key: [false; 16],
             screen: [[0; 64]; 32],
             draw: false,
+            last_timer_tick: Instant::now(),
         };
 
         e.memory[0..80].copy_from_slice(FONT_SET);
@@ -67,35 +70,45 @@ impl Emulator {
         self.key = [false; 16];
         self.screen = [[0; 64]; 32];
         self.draw = false;
+        self.last_timer_tick = Instant::now();
     }
 
     pub fn set_key_state(&mut self, index: usize, down: bool) {
-        if index > self.key.len() {
+        if index >= self.key.len() {
             panic!("Invalid key index specified: {}", index);
         }
         self.key[index] = down;
     }
 
     pub fn cycle(&mut self) -> u16 {
+        if self.pc + 1 >= self.memory.len() {
+            panic!("Program counter out of bounds: {:#x}", self.pc);
+        }
+
         // Reconstruct the opcode which is splitted in 2 bytes in the memory.
         let left = self.memory[self.pc] as u16;
-        let right = self.memory[(self.pc + 1)] as u16;
+        let right = self.memory[self.pc + 1] as u16;
         let op = left << 8 | right;
 
         self.process_opcode(op);
 
-        if self.dt > 0 {
-            self.dt -= 1;
-        }
-        if self.st > 0 {
-            self.st -= 1;
-            // TODO: beep
+        let timer_tick = Duration::from_secs_f64(1.0 / 60.0);
+        let now = Instant::now();
+        while now.duration_since(self.last_timer_tick) >= timer_tick {
+            if self.dt > 0 {
+                self.dt -= 1;
+            }
+            if self.st > 0 {
+                self.st -= 1;
+                // TODO: beep
+            }
+            self.last_timer_tick += timer_tick;
         }
 
         return op;
     }
 
-    pub fn load_program(&mut self, program: &Vec<u8>) {
+    pub fn load_program(&mut self, program: &[u8]) {
         if program.len() > (self.memory.len() - 0x200) {
             panic!("not enough memory");
         }
@@ -122,18 +135,22 @@ impl Emulator {
         let kk = (op & 0x00FF) as u8;
 
         // Increment the PC register for each cycle
-        if self.pc + 2 < 0xFFF {
-            self.next_instruction()
-        }
+        self.next_instruction();
 
         match op & 0xF000 {
             0x0000 => match op & 0x00FF {
                 // Clear display
-                0x00E0 => self.screen = [[0; 64]; 32],
+                0x00E0 => {
+                    self.screen = [[0; 64]; 32];
+                    self.draw = true;
+                }
                 // Return from a subroutine
                 0x00EE => {
-                    self.pc = self.stack[self.sp] as usize;
+                    if self.sp == 0 {
+                        panic!("Stack underflow on RET opcode");
+                    }
                     self.sp -= 1;
+                    self.pc = self.stack[self.sp] as usize;
                 }
                 // Ignore the 0nnn opcodes
                 _ => return,
@@ -142,8 +159,11 @@ impl Emulator {
                 self.pc = nnn as usize;
             }
             0x2000 => {
-                self.sp += 1;
+                if self.sp >= self.stack.len() {
+                    panic!("Stack overflow on CALL opcode");
+                }
                 self.stack[self.sp] = self.pc as u16;
+                self.sp += 1;
                 self.pc = nnn as usize;
             }
             0x3000 => {
@@ -190,7 +210,7 @@ impl Emulator {
                     self.v[x] = self.v[x].wrapping_add(self.v[y]);
                 }
                 0x0005 => {
-                    if self.v[x] > self.v[y] {
+                    if self.v[x] >= self.v[y] {
                         self.v[0xF] = 1;
                     } else {
                         self.v[0xF] = 0;
@@ -208,7 +228,7 @@ impl Emulator {
                     let vx = self.v[x];
                     let vy = self.v[y];
 
-                    if vy > vx {
+                    if vy >= vx {
                         self.v[0xF] = 1;
                     } else {
                         self.v[0xF] = 0;
@@ -254,15 +274,8 @@ impl Emulator {
                     let pixel = self.memory[(self.i + j) as usize];
                     for i in 0..8 {
                         if (pixel & (0x80 >> i)) != 0 {
-                            let mut pos_x = vx + i;
-                            let mut pos_y = vy + j;
-
-                            if pos_x >= 64 {
-                                pos_x = 0;
-                            }
-                            if pos_y >= 32 {
-                                pos_y = 0;
-                            }
+                            let pos_x = (vx + i) % 64;
+                            let pos_y = (vy + j) % 32;
 
                             if self.screen[pos_y as usize][pos_x as usize] == 1 {
                                 self.v[0xF] = 1;
@@ -278,14 +291,14 @@ impl Emulator {
                 0x009E => {
                     let vx = self.v[x];
 
-                    if self.key[vx as usize] {
+                    if (vx as usize) < self.key.len() && self.key[vx as usize] {
                         self.next_instruction();
                     }
                 }
                 0x00A1 => {
                     let vx = self.v[x];
 
-                    if !self.key[vx as usize] {
+                    if (vx as usize) < self.key.len() && !self.key[vx as usize] {
                         self.next_instruction();
                     }
                 }
@@ -296,14 +309,18 @@ impl Emulator {
                     self.v[x] = self.dt;
                 }
                 0x000A => {
-                    let mut pressed = false;
-                    while !pressed {
-                        for (i, key) in self.key.into_iter().enumerate() {
-                            if key {
-                                self.v[x] = i as u8;
-                                pressed = true;
-                            }
+                    let mut pressed_key = None;
+                    for (i, key) in self.key.iter().enumerate() {
+                        if *key {
+                            pressed_key = Some(i as u8);
+                            break;
                         }
+                    }
+
+                    if let Some(key) = pressed_key {
+                        self.v[x] = key;
+                    } else {
+                        self.pc -= 2;
                     }
                 }
                 0x0015 => {
